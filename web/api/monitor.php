@@ -47,14 +47,24 @@ switch ($action) {
 
     case 'devices':
         // Платы, приславшие stat в этот брокер: последнее состояние и время
-        $rows = relay_rows(relay_q($connect,
-            "SELECT m.device_id AS id, m.decoded, UNIX_TIMESTAMP(m.ts) AS ts, g.name_obj,
-                    EXISTS(SELECT 1 FROM general_info gi WHERE gi.id = m.device_id) AS registered
-               FROM mqtt_messages m
-               JOIN (SELECT device_id, MAX(id) AS mid FROM mqtt_messages
-                      WHERE broker_id = ? AND topic = 'stat' AND device_id IS NOT NULL GROUP BY device_id) x ON x.mid = m.id
-               LEFT JOIN general_info g ON g.id = m.device_id AND ? = 1
-              ORDER BY m.device_id", [$brokerId, (int)$broker['is_local']]));
+        // Последний stat каждого устройства — отдельным коротким запросом по индексу idx_topic_dev:
+        // один GROUP BY по всему журналу на месячном журнале выполнялся больше минуты (а опрос — каждые 5 с).
+        // Список устройств: собственный брокер — таблица devices, сторонний — устройства из его журнала.
+        $ids = (int)$broker['is_local'] === 1
+            ? array_map(fn($r) => (int)$r['id'], relay_rows(mysqli_query($connect, 'SELECT id FROM devices ORDER BY id')))
+            : array_map(fn($r) => (int)$r['device_id'], relay_rows(relay_q($connect,
+                'SELECT DISTINCT device_id FROM mqtt_messages FORCE INDEX (idx_dev_dir_ts) WHERE broker_id = ? AND device_id IS NOT NULL ORDER BY device_id', [$brokerId])));
+        $names = (int)$broker['is_local'] === 1
+            ? array_column(relay_rows(mysqli_query($connect, 'SELECT id, name_obj FROM general_info')), 'name_obj', 'id') : [];
+        $known = array_flip(array_map(fn($r) => (int)$r['id'], relay_rows(mysqli_query($connect, 'SELECT id FROM general_info'))));
+        $rows = [];
+        foreach ($ids as $did) {
+            $m = mysqli_fetch_assoc(relay_q($connect, "SELECT decoded, UNIX_TIMESTAMP(ts) AS ts FROM mqtt_messages FORCE INDEX (idx_topic_dev)
+                                                        WHERE broker_id = ? AND topic = 'stat' AND device_id = ? ORDER BY id DESC LIMIT 1", [$brokerId, $did]));
+            if ($m) {
+                $rows[] = ['id' => $did, 'decoded' => $m['decoded'], 'ts' => $m['ts'], 'name_obj' => $names[$did] ?? null, 'registered' => isset($known[$did])];
+            }
+        }
         $now = time();
         $out = [];
         foreach ($rows as $r) {

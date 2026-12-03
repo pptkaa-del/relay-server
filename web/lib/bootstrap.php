@@ -6,7 +6,7 @@
  * Настройки читаются из /etc/relay-server/config.php (создаётся install.sh).
  */
 
-const RELAY_VERSION       = '3.44';
+const RELAY_VERSION       = '3.46';
 const RELAY_CONFIG_FILE   = '/etc/relay-server/config.php';
 const RELAY_USERS_FILE    = '/etc/relay-server/users.php';
 const RELAY_OFFLINE_AFTER = 350; // секунд без stat → плата оффлайн (протокол, п.5)
@@ -68,6 +68,13 @@ function relay_db_connect(): ?mysqli
     }
     mysqli_set_charset($connect, 'utf8mb4');
     mysqli_query($connect, "SET time_zone = '" . date('P') . "'");
+    if (PHP_SAPI !== 'cli') {
+        // веб-запросы: запрос дольше 30 с база прерывает сама. Иначе PHP бросает ожидание (max_execution_time),
+        // а запрос продолжает работать в MariaDB; страницы опрашивают API каждые 5–10 с — такие запросы копятся
+        // и занимают базу целиком (подписчик не успевает записывать данные устройств). Подписчик и CLI — без лимита;
+        // резервное копирование снимает лимит само (api/backup.php). На MySQL (не MariaDB) команда игнорируется.
+        @mysqli_query($connect, 'SET SESSION max_statement_time = 30');
+    }
     return $connect;
 }
 
