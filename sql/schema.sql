@@ -496,3 +496,43 @@ CREATE TABLE IF NOT EXISTS `server_state` (
 -- ---------------------------------------------------------------------------
 ALTER TABLE `mqtt_simulations`
     ADD COLUMN IF NOT EXISTS `mirror_id` INT(11) DEFAULT NULL;
+
+-- ---------------------------------------------------------------------------
+-- v3.46: скорость при большом журнале (100 устройств, месяц работы)
+--   * индексы журнала MQTT под частые запросы панели: последнее сообщение устройства,
+--     счётчики, история АКБ (broker, device, direction, ts), список плат монитора
+--     (broker, topic, device, id), сводка вкладки «Сервер» (direction, ts).
+--     Добавляются без блокировки таблицы: подписчик продолжает писать.
+--   * battery_hourly — среднее АЦП АКБ по часам (подписчик дополняет с каждым stat):
+--     мониторинг АКБ за 7 и 30 дней читает её, а не весь журнал; хранится дольше журнала (365 дней).
+-- ---------------------------------------------------------------------------
+ALTER TABLE `mqtt_messages`
+    ADD INDEX IF NOT EXISTS `idx_dev_dir_ts` (`broker_id`, `device_id`, `direction`, `ts`),
+    ADD INDEX IF NOT EXISTS `idx_topic_dev` (`broker_id`, `topic`, `device_id`, `id`),
+    ADD INDEX IF NOT EXISTS `idx_dir_ts` (`direction`, `ts`),
+    ALGORITHM=INPLACE, LOCK=NONE;
+
+CREATE TABLE IF NOT EXISTS `battery_hourly` (
+    `device_id` INT(11) NOT NULL,
+    `hour` DATETIME NOT NULL,                 -- начало часа
+    `adc_sum` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    `n` INT(11) NOT NULL DEFAULT 0,           -- сколько stat за час
+    `last_ts` DATETIME NOT NULL,              -- последний stat за час
+    PRIMARY KEY (`device_id`, `hour`),
+    INDEX `idx_hour` (`hour`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- первое заполнение — из уже накопленного журнала (только если таблица пуста; на месячном журнале
+-- 100 устройств — 1–2 минуты, один раз); версия 1-1: АЦП АКБ в поле сигнала.
+-- READ COMMITTED: журнал читается без блокировок — подписчик продолжает записывать сообщения
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+INSERT INTO `battery_hourly` (`device_id`, `hour`, `adc_sum`, `n`, `last_ts`)
+SELECT m.`device_id`, DATE_FORMAT(m.`ts`, '%Y-%m-%d %H:00:00'),
+       SUM(CAST(JSON_VALUE(m.`decoded`, IF(COALESCE(g.`hw_version`, 0) = 11, '$.sl', '$.bat_adc')) AS UNSIGNED)), COUNT(*), MAX(m.`ts`)
+  FROM `mqtt_messages` m
+  LEFT JOIN `general_info` g ON g.`id` = m.`device_id`
+ WHERE m.`broker_id` = 1 AND m.`topic` = 'stat' AND m.`direction` = 'in' AND m.`retained` = 0 AND m.`device_id` IS NOT NULL
+   AND JSON_VALUE(m.`decoded`, IF(COALESCE(g.`hw_version`, 0) = 11, '$.sl', '$.bat_adc')) IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM `battery_hourly` LIMIT 1)
+ GROUP BY m.`device_id`, DATE_FORMAT(m.`ts`, '%Y-%m-%d %H:00:00');
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;

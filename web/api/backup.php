@@ -8,6 +8,7 @@
  */
 require __DIR__ . '/../conectbd.php';
 require __DIR__ . '/../lib/sqlimport.php';
+@mysqli_query($connect, 'SET SESSION max_statement_time = 0'); // дамп и загрузка большой БД — дольше обычного лимита 30 с
 
 if (!relay_is_admin()) {
     relay_forbidden();

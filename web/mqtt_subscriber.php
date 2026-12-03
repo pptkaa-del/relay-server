@@ -188,6 +188,13 @@ function handleStat(array $d, bool $retained): void
         return;
     }
 
+    // АКБ — в почасовую таблицу (мониторинг АКБ за 7 и 30 дней); версия 1-1: АЦП АКБ в поле сигнала
+    $batAdc = isset($d['bat_adc']) ? (int)$d['bat_adc'] : (relay_is_v11($c, $id) ? $sl : null);
+    if ($batAdc !== null) {
+        @relay_q($c, "INSERT INTO battery_hourly (device_id, hour, adc_sum, n, last_ts) VALUES (?, DATE_FORMAT(NOW(), '%Y-%m-%d %H:00:00'), ?, 1, NOW())
+                      ON DUPLICATE KEY UPDATE adc_sum = adc_sum + VALUES(adc_sum), n = n + 1, last_ts = VALUES(last_ts)", [$id, $batAdc]);
+    }
+
     // 3. Сравниваем с текущим состоянием → device_last_update и события
     $cur = [1 => 0, 2 => 0, 3 => 0, 4 => 0];
     foreach (relay_rows(relay_q($c, 'SELECT relay_num, state FROM relay_states WHERE device_id = ?', [$id])) as $row) {
@@ -397,16 +404,31 @@ function cleanupLogs(): void
 {
     $c = db();
     @relay_q($c, 'DELETE FROM server_stats WHERE ts < NOW() - INTERVAL 30 DAY');
+    @relay_q($c, 'DELETE FROM battery_hourly WHERE hour < NOW() - INTERVAL 365 DAY');
     $cfg = relay_config();
     $days = (int)($cfg['log_retention_days'] ?? 14);
     $evDays = (int)($cfg['events_retention_days'] ?? 180);
-    relay_q($c, 'DELETE FROM mqtt_messages WHERE ts < NOW() - INTERVAL ? DAY', [$days]);
-    $n = mysqli_affected_rows($c);
-    relay_q($c, 'DELETE FROM device_events WHERE ts < NOW() - INTERVAL ? DAY', [$evDays]);
-    $n2 = mysqli_affected_rows($c);
+    // порциями по 5000 строк и не дольше ~5 с за раз: подписчик однопоточный, и одно большое удаление
+    // (после простоя или при уменьшении срока хранения — сотни тысяч строк) остановило бы приём данных
+    // от устройств на минуты; не успели — продолжим через час
+    $n = cleanupChunked($c, 'mqtt_messages', $days);
+    $n2 = cleanupChunked($c, 'device_events', $evDays);
     if ($n > 0 || $n2 > 0) {
         writeLog("очистка: сообщений $n (старше $days дн.), событий $n2 (старше $evDays дн.)");
     }
+}
+
+function cleanupChunked(mysqli $c, string $table, int $days, int $chunk = 5000, float $budget = 5.0): int
+{
+    $total = 0;
+    $t0 = microtime(true);
+    do {
+        // без подготовленного запроса: после него mysqli_affected_rows не возвращает число удалённых строк
+        mysqli_query($c, "DELETE FROM `$table` WHERE ts < NOW() - INTERVAL " . max(1, $days) . " DAY LIMIT $chunk");
+        $n = max(0, mysqli_affected_rows($c));
+        $total += $n;
+    } while ($n === $chunk && microtime(true) - $t0 < $budget);
+    return $total;
 }
 
 /**
@@ -774,7 +796,7 @@ function simMirrorPublish(string $k, string $payload): void
 function simMirrorLast(string $k): void
 {
     global $sims;
-    $res = relay_q(db(), "SELECT payload_hex FROM mqtt_messages WHERE device_id = ? AND topic = 'stat' AND direction = 'in'
+    $res = relay_q(db(), "SELECT payload_hex FROM mqtt_messages FORCE INDEX (idx_device) WHERE device_id = ? AND topic = 'stat' AND direction = 'in'
                           ORDER BY id DESC LIMIT 1", [$sims[$k]['mirror']]);
     $m = $res instanceof mysqli_result ? mysqli_fetch_row($res) : null;
     $payload = $m ? @hex2bin((string)$m[0]) : false;

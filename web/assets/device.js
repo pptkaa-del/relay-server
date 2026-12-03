@@ -137,8 +137,14 @@
     batHours = +b.dataset.h; $$('#bat-range button').forEach(x => x.classList.toggle('on', x === b)); loadBattery();
   });
 
+  // история АКБ — при открытии, при новом значении АЦП (новый stat) и не чаще раза в минуту, а не каждые 5 с
+  let batKey = '', batAt = 0;
   async function load() {
-    try { dev = (await api('/api/devices.php', { action: 'get', id })).device; render(); loadBattery(); }
+    try {
+      dev = (await api('/api/devices.php', { action: 'get', id })).device; render();
+      const k = batHours + ':' + (dev.bat_adc_ts || 0);
+      if (k !== batKey || Date.now() - batAt > 60000) { batKey = k; batAt = Date.now(); loadBattery(); }
+    }
     catch (e) { $('#lastdata').innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
   }
 

@@ -10,8 +10,11 @@
   const BST = { connected: ['success', 'подключён'], connecting: ['info', 'подключение…'], error: ['error', 'ошибка'], disabled: ['', 'отключён'] };
 
   /* ---------- Брокеры ---------- */
-  async function loadBrokers() {
-    brokers = (await api('/api/brokers.php', { action: 'list' })).brokers;
+  let msgCounts = {}; // число сообщений в журнале по брокерам — только при открытом окне «Брокеры» (запрос тяжёлый)
+  async function loadBrokers(withCounts = false) {
+    brokers = (await api('/api/brokers.php', withCounts ? { action: 'list', counts: 1 } : { action: 'list' })).brokers;
+    if (withCounts) msgCounts = Object.fromEntries(brokers.map(b => [b.id, b.messages]));
+    brokers.forEach(b => { if (b.messages == null) b.messages = msgCounts[b.id] ?? '…'; });
     if (!brokers.some(b => b.id === broker)) broker = brokers[0]?.id || 1;
     $('#broker').innerHTML = brokers.map(b => `<option value="${b.id}">${esc(b.name)}${b.is_local ? ' (свой)' : ''}${b.enabled ? '' : ' — отключён'}</option>`).join('');
     $('#broker').value = broker;
@@ -48,7 +51,7 @@
     renderBrokerInfo(); loadDevices(); loadMessages(true);
   }
   $('#broker').addEventListener('change', e => selectBroker(+e.target.value));
-  $('#b-brokers').addEventListener('click', () => { renderBrokerList(); $('#brokers').showModal(); });
+  $('#b-brokers').addEventListener('click', () => { renderBrokerList(); $('#brokers').showModal(); loadBrokers(true).catch(() => {}); }); // при открытии — с числом сообщений
   $('#brokers').addEventListener('click', async e => {
     if (e.target.closest('[data-close]')) return $('#brokers').close();
     const ed = e.target.closest('[data-edit]'), tg = e.target.closest('[data-toggle]'), dl = e.target.closest('[data-del]');

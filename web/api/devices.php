@@ -155,7 +155,8 @@ switch ($action) {
     case 'list':
         $devices = device_rows($connect);
         $sum = relay_devices_summary($devices);
-        $last = mysqli_fetch_assoc(mysqli_query($connect, "SELECT MAX(ts) AS ts, UNIX_TIMESTAMP(MAX(ts)) AS t FROM mqtt_messages WHERE broker_id = 1 AND direction = 'in'"));
+        // последняя запись по id (индекс idx_broker), а не MAX(ts) по всему журналу — тот читал все строки
+        $last = mysqli_fetch_assoc(mysqli_query($connect, "SELECT ts, UNIX_TIMESTAMP(ts) AS t FROM mqtt_messages WHERE broker_id = 1 AND direction = 'in' ORDER BY id DESC LIMIT 1")) ?: ['t' => null];
         relay_json(['devices' => $devices, 'summary' => $sum, 'last_message_ts' => $last['t'] ? (int)$last['t'] : null, 'now' => time(),
                     'is_admin' => relay_is_admin()]);
 
@@ -168,8 +169,9 @@ switch ($action) {
         $d = $rows[0];
         // последнее поступление данных: последнее входящее сообщение платы
         $m = mysqli_fetch_assoc(relay_q($connect,
-            "SELECT id, ts, UNIX_TIMESTAMP(ts) AS t, topic, decoded, retained, payload_hex FROM mqtt_messages
-              WHERE broker_id = 1 AND device_id = ? AND direction = 'in' ORDER BY id DESC LIMIT 1", [$id]));
+            "SELECT id, ts, UNIX_TIMESTAMP(ts) AS t, topic, decoded, retained, payload_hex FROM mqtt_messages FORCE INDEX (idx_dev_dir_ts)
+              WHERE broker_id = 1 AND device_id = ? AND direction = 'in' ORDER BY ts DESC LIMIT 1", [$id]));
+        // FORCE INDEX: без него MariaDB пересекает idx_device и idx_broker_device и сортирует все пакеты устройства (секунды)
         if ($m) {
             $m['t'] = (int)$m['t'];
             $m['retained'] = (bool)$m['retained'];
@@ -536,7 +538,9 @@ switch ($action) {
     case 'battery_all':
         // мониторинг АКБ: все устройства, которые видит пользователь, с включённым контролем АКБ
         $hours = in_array((int)($_GET['hours'] ?? 24), [24, 168, 720], true) ? (int)$_GET['hours'] : 24;
-        $bucket = max(300, (int)round($hours * 3600 / 240 / 60) * 60);  // ~240 точек на устройство: 24 ч — 6 мин, 7 дн — 42 мин, 30 дн — 3 ч
+        // 24 ч — из журнала (точка — 6 мин); 7 и 30 дней — из почасовой таблицы battery_hourly (точка — 1 ч и 3 ч)
+        $bucket = $hours <= 24 ? 360 : ($hours <= 168 ? 3600 : 3 * 3600);
+        $hourly = $hours > 24 && mysqli_query($connect, 'SELECT 1 FROM battery_hourly LIMIT 0');
         $devs = array_values(array_filter(device_rows($connect), fn($d) => $d['bat_on']));
         $out = [];
         $byField = ['$.bat_adc' => [], '$.sl' => []];
@@ -552,7 +556,7 @@ switch ($action) {
         foreach ($devs as $d) {
             $cal[$d['id']] = [$d['cal_low'], $d['cal_high'], $d['bat_type']];
         }
-        foreach ($byField as $field => $ids) {
+        foreach ($hourly ? [] : $byField as $field => $ids) {
             if (!$ids) {
                 continue;
             }
@@ -563,6 +567,22 @@ switch ($action) {
                    FROM mqtt_messages
                   WHERE ts > NOW() - INTERVAL ? HOUR AND broker_id = 1 AND topic = 'stat' AND direction = 'in'
                     AND device_id IN ($in) AND JSON_VALUE(decoded, '$field') IS NOT NULL
+                  GROUP BY device_id, k ORDER BY device_id, k", [$bucket, $hours]));
+            foreach ($rows as $r) {
+                $id = (int)$r['device_id'];
+                [$lo, $hi, $type] = $cal[$id];
+                $v = relay_battery_voltage((int)round((float)$r['adc']), $lo, $hi, (int)$type);
+                if ($v !== null) {
+                    $out[$id]['points'][] = [(int)$r['t'], $v];
+                }
+            }
+        }
+        if ($hourly && $out) {
+            $in = implode(',', array_map('intval', array_keys($out)));
+            $rows = relay_rows(relay_q($connect,
+                "SELECT device_id, FLOOR(UNIX_TIMESTAMP(hour) / ?) AS k, MAX(UNIX_TIMESTAMP(last_ts)) AS t, SUM(adc_sum) / SUM(n) AS adc
+                   FROM battery_hourly
+                  WHERE hour > NOW() - INTERVAL ? HOUR AND device_id IN ($in) AND n > 0
                   GROUP BY device_id, k ORDER BY device_id, k", [$bucket, $hours]));
             foreach ($rows as $r) {
                 $id = (int)$r['device_id'];

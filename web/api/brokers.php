@@ -79,9 +79,15 @@ function broker_input(mysqli $db): array
 switch ($action) {
     case 'list':
         $rows = relay_rows(mysqli_query($connect, 'SELECT * FROM mqtt_brokers ORDER BY is_local DESC, id'));
+        // последнее сообщение — по индексу (быстро); число сообщений в журнале — только по запросу (counts=1,
+        // окно «Брокеры»): COUNT по месячному журналу занимает секунды, а монитор опрашивает список каждые 10 с
+        $withCounts = ($_GET['counts'] ?? '') === '1';
         $counts = [];
-        foreach (relay_rows(mysqli_query($connect, 'SELECT broker_id, COUNT(*) AS n, UNIX_TIMESTAMP(MAX(ts)) AS t FROM mqtt_messages GROUP BY broker_id')) as $r) {
-            $counts[(int)$r['broker_id']] = ['messages' => (int)$r['n'], 'last_ts' => (int)$r['t']];
+        foreach ($rows as $b) {
+            $bid = (int)$b['id'];
+            $t = mysqli_fetch_row(relay_q($connect, 'SELECT UNIX_TIMESTAMP(ts) FROM mqtt_messages WHERE broker_id = ? ORDER BY id DESC LIMIT 1', [$bid]));
+            $counts[$bid] = ['messages' => $withCounts ? (int)mysqli_fetch_row(relay_q($connect, 'SELECT COUNT(*) FROM mqtt_messages WHERE broker_id = ?', [$bid]))[0] : null,
+                             'last_ts' => $t && $t[0] !== null ? (int)$t[0] : null];
         }
         relay_json(['brokers' => array_map(fn($b) => broker_public($b) + ($counts[(int)$b['id']] ?? ['messages' => 0, 'last_ts' => null]), $rows)]);
 
